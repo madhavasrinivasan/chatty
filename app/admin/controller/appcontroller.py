@@ -444,53 +444,114 @@ class  AppController:
         store_id: int,
         limit: int | None = None,
     ) -> dict:
-        """Embed product images for visual search. Safe to re-run; only missing rows."""
+        """
+        Embed product images for visual search (`image_embedding`) AND enrich
+        `content` + `embedding` with a visible-only `visual_description` so
+        text/keyword search works well even when merchant descriptions are sparse.
+        Safe to re-run; downloads each product image once and only fills missing fields.
+        """
         if not bool(getattr(settings, "image_embedding_enabled", True)):
             return {"processed": 0, "updated": 0, "skipped": "disabled"}
 
+        enrich_enabled = bool(getattr(settings, "image_visual_enrichment_enabled", True))
         controller = AdminDbContoller()
         batch_size = int(limit or getattr(settings, "image_embedding_batch_size", 100) or 100)
         rows = await controller.fetch_products_missing_image_embedding(
-            store_id, limit=batch_size
+            store_id,
+            limit=batch_size,
+            include_visual_enrichment=enrich_enabled,
         )
         if not rows:
-            return {"processed": 0, "updated": 0, "remaining": 0}
+            return {"processed": 0, "updated": 0, "visually_enriched": 0, "remaining": 0}
 
         concurrency = max(1, int(getattr(settings, "image_embedding_concurrency", 3) or 3))
         sem = asyncio.Semaphore(concurrency)
         updated = 0
+        visually_enriched = 0
 
         async def _one(row: dict) -> None:
-            nonlocal updated
+            nonlocal updated, visually_enriched
             async with sem:
                 image_url = str(row.get("image_url") or "").strip()
                 if not image_url:
                     return
+                need_img_emb = not bool(row.get("has_image_embedding"))
+                need_vis_desc = enrich_enabled and row.get("visual_description") is None
+                if not need_img_emb and not need_vis_desc:
+                    return
                 try:
-                    embedding = await Services.generate_multimodal_embedding(
-                        image_url=image_url
+                    image_bytes, mime_type = await Services.resolve_image_bytes(
+                        None, image_url
                     )
-                    if embedding:
-                        await controller.update_product_image_embedding(
-                            int(row["id"]), embedding
+                    if not image_bytes:
+                        return
+
+                    # Run pure image embedding and visual catalog captioning in parallel.
+                    img_emb_task = (
+                        Services.generate_multimodal_embedding(
+                            image_bytes=image_bytes, mime_type=mime_type
+                        )
+                        if need_img_emb
+                        else asyncio.sleep(0, result=None)
+                    )
+                    vis_desc_task = (
+                        Services.describe_product_image_for_catalog(
+                            image_bytes,
+                            mime_type=mime_type,
+                            title=str(row.get("title") or ""),
+                        )
+                        if need_vis_desc
+                        else asyncio.sleep(0, result=None)
+                    )
+                    image_emb, visual_desc = await asyncio.gather(
+                        img_emb_task, vis_desc_task, return_exceptions=True
+                    )
+                    if isinstance(image_emb, Exception):
+                        print(f"⚠️ Image embed error for product {row.get('id')}: {image_emb}", flush=True)
+                        image_emb = None
+                    if isinstance(visual_desc, Exception):
+                        print(f"⚠️ Visual caption error for product {row.get('id')}: {visual_desc}", flush=True)
+                        visual_desc = None
+
+                    enriched_content: str | None = None
+                    text_emb: list[float] | None = None
+                    if isinstance(visual_desc, str) and visual_desc.strip():
+                        enriched_content = Services.merge_visual_description(
+                            str(row.get("content") or ""), visual_desc
+                        )
+                        text_emb = await Services.generate_embedding(enriched_content) or None
+
+                    if image_emb or (isinstance(visual_desc, str) and visual_desc.strip()):
+                        await controller.update_product_visual_enrichment(
+                            int(row["id"]),
+                            image_embedding=image_emb if image_emb else None,
+                            visual_description=visual_desc.strip() if isinstance(visual_desc, str) and visual_desc.strip() else None,
+                            enriched_content=enriched_content,
+                            text_embedding=text_emb,
                         )
                         updated += 1
+                        if isinstance(visual_desc, str) and visual_desc.strip():
+                            visually_enriched += 1
                 except Exception as img_err:
                     print(
-                        f"⚠️ Image embedding failed for product {row.get('id')}: {img_err}",
+                        f"⚠️ Image embedding/enrichment failed for product {row.get('id')}: {img_err}",
                         flush=True,
                     )
 
         await asyncio.gather(*[_one(row) for row in rows], return_exceptions=True)
-        remaining = await controller.count_products_missing_image_embedding(store_id)
+        remaining = await controller.count_products_missing_image_embedding(
+            store_id, include_visual_enrichment=enrich_enabled
+        )
         print(
-            f"🖼️ Image embeddings: processed={len(rows)} updated={updated} "
+            f"🖼️ Image embeddings + visual enrichment: processed={len(rows)} "
+            f"updated={updated} visually_enriched={visually_enriched} "
             f"remaining={remaining} store_id={store_id}",
             flush=True,
         )
         return {
             "processed": len(rows),
             "updated": updated,
+            "visually_enriched": visually_enriched,
             "remaining": remaining,
         }
 
@@ -690,60 +751,47 @@ class  AppController:
         print(f"✅ Collections ingestion complete. Upserted {len(pending)} collection rows.")
 
     @staticmethod
-    async def ingest_comez_store_content(store_id: int, store_name: str):
-        """Best-effort page and policy sync for Comez from storefront endpoints."""
+    async def ingest_comez_store_content(
+        store_id: int,
+        store_name: str,
+        *,
+        custom_domain: bool = False,
+        x_store: str | None = None,
+        access_token: str | None = None,
+    ):
+        """Policy + about sync for Comez using ComezService.get_policy (doc §1.9)."""
+        from app.core.services.comez_service import ComezService
+
         controller = AdminDbContoller()
-        endpoints = {
-            "terms": "/user/home/getterms",
-            "disclaimer": "/user/home/getdisclaimer",
-            "refund": "/user/home/getrefundpolicy",
-            "return": "/user/home/getreturnpolicy",
-            "shipping": "/user/home/getshipingpolicy",
-            "about": "/user/home/getactiveabout",
-        }
-        
-        headers = {
-            "storename": store_name,
-            "x-custom-domain": "false",
-        }
+        policy_kinds = ("terms", "disclaimer", "refund", "return", "shipping", "about")
 
         print("📖 Ingesting Comez Pages and Policies...")
-        for name, path in endpoints.items():
-            url = f"{settings.comez_base_url}{path}"
+        for name in policy_kinds:
             try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    resp = await client.post(url, headers=headers, json={})
-                
-                if resp.status_code != 200:
-                    continue
-                
-                res_data = resp.json().get("data") or {}
-                content_text = ""
-                title = f"{name.capitalize()} Policy"
-                
-                if isinstance(res_data, list) and res_data:
-                    chunks = []
-                    for row in res_data:
-                        if isinstance(row, dict):
-                            chunks.append(row.get("content") or row.get("description") or row.get("name") or "")
-                    content_text = "\n\n".join([c for c in chunks if c])
-                elif isinstance(res_data, dict):
-                    content_text = res_data.get("content") or res_data.get("description") or res_data.get("name") or ""
-                    if res_data.get("title"):
-                        title = res_data["title"]
-                
+                res = await ComezService.get_policy(
+                    store_name,
+                    name,
+                    access_token=access_token,
+                    custom_domain=custom_domain,
+                    x_store=x_store,
+                )
+                content_text = res.get("html") or ""
+                title = f"{name.capitalize()} Policy" if name != "about" else "About Us"
+
                 if not content_text or len(content_text.strip()) < 10:
                     continue
-                
+
                 soup = BeautifulSoup(content_text, "html.parser")
                 clean_text = soup.get_text(separator=" ").strip()
+                if len(clean_text) < 10:
+                    continue
                 full_content = f"{title}: {clean_text}"
                 embedding = await Services.generate_embedding(full_content)
-                
+
                 handle = name.lower().replace(" ", "-")
                 shopify_product_id = f"comez_policy_{store_id}_{name}"
-                url_path = f"/policies/{handle}" if name != "about" else "/about"
-                
+                url_path = f"/policies/{handle}" if name != "about" else "/pages/about-us"
+
                 await controller.insert_store_knowledge_raw(
                     store_id=store_id,
                     shopify_product_id=shopify_product_id,
@@ -800,7 +848,8 @@ class  AppController:
                     for item in raw_products:
                         if not isinstance(item, dict):
                             continue
-                        if item.get("status") == "inactive":
+                        status_val = str(item.get("status") or "active").strip().lower()
+                        if status_val != "active":
                             continue
                             
                         clean_product = ComezService.transform_comez_product(item)
@@ -814,7 +863,13 @@ class  AppController:
                         await Services.insert_products_to_database(products_list, chatbot_id=chatbot_id)
                     print("✅ Comez products inserted to database.")
 
-                    await AppController.ingest_comez_store_content(shop_details.id, store_name.strip())
+                    await AppController.ingest_comez_store_content(
+                        shop_details.id,
+                        store_name.strip(),
+                        custom_domain=bool(getattr(shop_details, "custom_domain", False)),
+                        x_store=getattr(shop_details, "x_store", None) or store_name.strip(),
+                        access_token=getattr(shop_details, "access_token", None),
+                    )
                     # Visual search: queue product-image embedding separately so the
                     # catalog sync task stays fast. The worker embeds missing images.
                     await AdminDbContoller().create_background_task(
@@ -1533,6 +1588,14 @@ class  AppController:
                         synth_query = (request.message or "").strip()
                         if user_has_image:
                             synth_query = f"{synth_query} [User uploaded a photo to find visually matching products]".strip() if synth_query else "Find products matching the uploaded photo"
+                        synth_adapter = None
+                        if store is not None:
+                            try:
+                                from app.core.services.commerce import get_commerce_adapter
+
+                                synth_adapter = get_commerce_adapter(store)
+                            except Exception:
+                                synth_adapter = None
                         final, synth_usage = await generate_final_response(
                             user_query=synth_query,
                             hybrid_results=rows,
@@ -1549,6 +1612,8 @@ class  AppController:
                             visual_search=user_has_image,
                             thinking_budget=synth_budget,
                             system_prompt_override=system_prompt_override,
+                            adapter=synth_adapter,
+                            store_type=str(getattr(getattr(store, "store_type", None), "value", getattr(store, "store_type", "")) or "").lower() if store else None,
                         )
                         agent_order = result.get("order_status")
                         if isinstance(agent_order, dict) and agent_order.get("found"):

@@ -502,6 +502,8 @@ async def generate_final_response(
     visual_search: bool = False,
     thinking_budget: int | None = None,
     system_prompt_override: str | None = None,
+    adapter: Any = None,
+    store_type: str | None = None,
 ) -> tuple[FinalFrontendResponse, dict[str, dict[str, int]]]:
     """
     Top-to-bottom flow:
@@ -807,9 +809,20 @@ Output ONLY valid JSON, no markdown code block.
     async def check_one(item: tuple) -> FrontendProductCard | None:
         pid, variant_id, title, price, currency, handle, image_url = item
         try:
-            in_stock = await check_shopify_inventory_rest(
-                variant_id, shop_domain, access_token
-            ) if (shop_domain and access_token) else True
+            if (store_type or "").lower() == "comez" and adapter is not None:
+                res = await adapter.check_variant_stock(variant_id=variant_id, quantity=1)
+                # Fail-open on network/system errors; drop only when explicitly unavailable
+                msg = str(res.get("message") or "").lower()
+                if res.get("available") is False and ("stock" in msg or "not available" in msg or "no product" in msg):
+                    in_stock = False
+                elif res.get("available") is True:
+                    in_stock = True
+                else:
+                    in_stock = None
+            else:
+                in_stock = await check_shopify_inventory_rest(
+                    variant_id, shop_domain, access_token
+                ) if (shop_domain and access_token) else True
         except Exception:
             in_stock = None
         # Fail-open: only drop the card when inventory is CONFIRMED out of stock (False).

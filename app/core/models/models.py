@@ -166,6 +166,7 @@ class store_knowledge(Model):
     price = fields.DecimalField(max_digits=10, decimal_places=2, null=True)  
     stock = fields.IntField(default=0)
     image_url = fields.TextField(null=True)
+    visual_description = fields.TextField(null=True)
     variant_data = fields.JSONField(null=True)
     # Shopify collection titles for this product (JSONB array). Run ALTER TABLE if missing.
     collection_handles = fields.JSONField(null=True)

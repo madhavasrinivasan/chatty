@@ -9,11 +9,21 @@ from typing import Any
 import httpx
 from bs4 import BeautifulSoup
 
+from urllib.parse import quote, urlparse
+
 from app.core.config.config import settings
 from app.core.models.models import product_type
 
 
 class ComezService:
+    @staticmethod
+    def is_partner_token(access_token: str | None) -> bool:
+        """Partner / headless Store API tokens start with `cmz_st_`."""
+        token = (access_token or "").strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
+        return token.startswith("cmz_st_")
+
     @staticmethod
     def build_headers(
         store_name: str,
@@ -23,23 +33,66 @@ class ComezService:
         x_store: str | None = None,
         include_auth: bool = True,
     ) -> dict[str, str]:
-        """Standard Comez tenant + auth headers for User and Editor APIs."""
+        """Standard Comez tenant + auth headers for User, Editor, and Partner APIs."""
         slug = (store_name or "").strip()
         x_store_val = (x_store or slug).strip()
         headers = {
             "storename": slug,
             "x-store": x_store_val,
-            "x-custom-domain": "true" if custom_domain else "false",
             "Content-Type": "application/json",
         }
+        # Only set x-custom-domain when true — sending "false" triggers custom-domain
+        # lookup on Comez's storeMiddleware (truthy string check) and returns 400.
+        if custom_domain:
+            headers["x-custom-domain"] = "true"
         if include_auth and access_token:
             token = access_token.strip()
-            headers["Authorization"] = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+            raw_token = token[7:].strip() if token.lower().startswith("bearer ") else token
+            headers["Authorization"] = f"Bearer {raw_token}"
+            if raw_token.startswith("cmz_st_"):
+                headers["x-store-token"] = raw_token
         return headers
 
     @staticmethod
     def _user_base() -> str:
         return f"{settings.comez_base_url.rstrip('/')}/user/home"
+
+    @staticmethod
+    def _store_api_base() -> str:
+        return f"{settings.comez_base_url.rstrip('/')}/api/store"
+
+    @staticmethod
+    def resolve_image_url(raw: str | None) -> str | None:
+        """Resolve Comez media filename / path to an absolute URL (doc §1.5)."""
+        if not raw or not isinstance(raw, str):
+            return None
+        val = raw.strip()
+        if not val:
+            return None
+        if val.startswith("data:") or val.startswith("/assets/") or val.startswith("/placeholder"):
+            return val
+
+        bucket_base = (getattr(settings, "comez_image_bucket_url", "") or "").rstrip("/")
+        api_base = settings.comez_base_url.rstrip("/")
+
+        def _encode_rel(path_str: str) -> str:
+            cleaned = re.sub(r"^/?images/", "", path_str.lstrip("/"))
+            return "/".join(quote(seg, safe=",") for seg in cleaned.split("/") if seg)
+
+        if val.startswith("http://") or val.startswith("https://"):
+            parsed = urlparse(val)
+            host = (parsed.hostname or "").lower()
+            if bucket_base and val.startswith(bucket_base):
+                return f"{bucket_base}/{_encode_rel(parsed.path)}"
+            if host in ("localhost", "127.0.0.1") or host.endswith(".localhost") or "api.comez" in host:
+                rel = _encode_rel(parsed.path)
+                return f"{bucket_base}/{rel}" if bucket_base else f"{api_base}/images/{rel}"
+            return val
+
+        rel = _encode_rel(val)
+        if not rel:
+            return None
+        return f"{bucket_base}/{rel}" if bucket_base else f"{api_base}/images/{rel}"
 
     @staticmethod
     async def fetch_all_products(
@@ -49,11 +102,19 @@ class ComezService:
         custom_domain: bool = False,
         x_store: str | None = None,
         access_token: str | None = None,
+        status: str = "active",
     ) -> list[dict[str, Any]]:
         """
-        Fetch all raw products from Comez backend.
+        Fetch raw products from Comez backend.
+        Uses Partner API `GET /api/store/products` when a `cmz_st_` token is configured,
+        falling back to legacy `GET /editor/ecommerce/getallproducts`.
         """
-        url = f"{settings.comez_base_url.rstrip('/')}/editor/ecommerce/getallproducts"
+        use_partner = ComezService.is_partner_token(access_token)
+        url = (
+            f"{ComezService._store_api_base()}/products"
+            if use_partner
+            else f"{settings.comez_base_url.rstrip('/')}/editor/ecommerce/getallproducts"
+        )
         headers = ComezService.build_headers(
             store_name,
             access_token=access_token,
@@ -61,10 +122,13 @@ class ComezService:
             x_store=x_store,
             include_auth=bool(access_token),
         )
+        params: dict[str, Any] = {}
+        if status:
+            params["status"] = status
 
         try:
             async with httpx.AsyncClient(timeout=timeout_s) as client:
-                resp = await client.get(url, headers=headers)
+                resp = await client.get(url, headers=headers, params=params)
             
             if resp.status_code != 200:
                 print(f"⚠️ Comez fetch_all_products failed with status {resp.status_code}: {resp.text[:200]}")
@@ -135,9 +199,7 @@ class ComezService:
         elif isinstance(raw_media, str):
             image_url = raw_media
         if image_url and isinstance(image_url, str):
-            if not (image_url.startswith("http://") or image_url.startswith("https://")):
-                image_url = f"{settings.comez_base_url.rstrip('/')}/images/{image_url.lstrip('/')}"
-            return image_url
+            return ComezService.resolve_image_url(image_url)
         return None
 
     @staticmethod
@@ -278,6 +340,119 @@ class ComezService:
 
 
     @staticmethod
+    def _normalize_payment_status(raw_status: Any) -> str:
+        s = str(raw_status or "").strip().lower()
+        if s in ("paid", "success", "sucssess", "completed"):
+            return "paid"
+        if s == "cod":
+            return "cod"
+        if s in ("refunded", "partially_refunded", "partially_paid", "pending", "failed"):
+            return s
+        return s or "unpaid"
+
+    @staticmethod
+    def _normalize_fulfillment_status(delivery_status: Any) -> str:
+        s = str(delivery_status or "").strip().lower()
+        if s == "delivered":
+            return "fulfilled"
+        if s in ("shipped", "outfordelivery", "out_for_delivery"):
+            return "partial"
+        if s in ("cancelled", "returned", "rto"):
+            return s
+        return "unfulfilled"
+
+    @staticmethod
+    def _format_order_detail_rows(orders: list[dict[str, Any]], clean_id: str, raw_source: str) -> dict[str, Any]:
+        main_order = orders[0]
+        line_items = []
+        for row in orders:
+            if not isinstance(row, dict):
+                continue
+            qty_raw = row.get("quantity")
+            try:
+                qty = int(float(qty_raw)) if qty_raw is not None else 0
+            except (TypeError, ValueError):
+                qty = 0
+            item_name = row.get("product_name") or row.get("name") or "Product"
+            variant_name = row.get("variant_name") or row.get("varaint_name") or ""
+            line = f"{item_name} ({variant_name})" if variant_name else item_name
+            line_items.append({
+                "title": item_name,
+                "quantity": qty,
+                "variant_title": variant_name,
+                "sku": (row.get("v_sku") or row.get("sku") or "").strip(),
+                "display_line": f"{line} × {qty}" if qty else line,
+            })
+
+        order_number = (
+            main_order.get("display_order_id")
+            or main_order.get("internal_order_id")
+            or main_order.get("order_id")
+            or clean_id
+        )
+        order_name = f"#{order_number}" if not str(order_number).startswith("#") else str(order_number)
+        delivery_status = main_order.get("delivery_status") or "pending"
+        payment_status = ComezService._normalize_payment_status(
+            main_order.get("payment_status") or main_order.get("payment_satus")
+        )
+        tracking_id = main_order.get("tracking_id") or None
+        tracking_url = main_order.get("tracking_url") or None
+        courier = (
+            main_order.get("courier_company_name")
+            or main_order.get("shipping_partner_name")
+            or main_order.get("courier_name")
+            or main_order.get("shipping_partner")
+            or None
+        )
+        total_price = main_order.get("discounted_amount") or main_order.get("total")
+        order_date = main_order.get("date") or ""
+
+        parts = [f"Status: {str(delivery_status).capitalize()}"]
+        if courier:
+            parts.append(str(courier))
+        if tracking_id:
+            parts.append(f"Tracking: {tracking_id}")
+        if tracking_url:
+            parts.append(str(tracking_url))
+        summary_line = " · ".join(parts)
+
+        fulfillments = (
+            [
+                {
+                    "status": delivery_status,
+                    "tracking_company": courier,
+                    "tracking_number": tracking_id,
+                    "tracking_url": tracking_url,
+                    "summary_line": summary_line,
+                }
+            ]
+            if (tracking_id or delivery_status or courier)
+            else []
+        )
+        shipping_obj = {
+            "fulfillments": fulfillments,
+            "summary_lines": [summary_line] if summary_line else [],
+        }
+
+        return {
+            "found": True,
+            "order_name": order_name,
+            "id": order_number,
+            "fulfillment_status": ComezService._normalize_fulfillment_status(delivery_status),
+            "financial_status": payment_status,
+            "total_price": total_price,
+            "currency": "INR",
+            "created_at": str(order_date) if order_date else "",
+            "updated_at": "",
+            "created_at_relative": "recently",
+            "line_items": line_items,
+            "shipping": shipping_obj,
+            "shipping_payload": shipping_obj,
+            "customer_email": main_order.get("email"),
+            "raw_source": raw_source,
+        }
+
+    @staticmethod
     async def get_order_status(
         store_name: str,
         access_token: str,
@@ -288,8 +463,10 @@ class ComezService:
         x_store: str | None = None,
     ) -> dict[str, Any]:
         """
-        Fetch order status from Comez User API (preferred: getordersummary by display id).
-        Falls back to getorderdetails. Returns a dict matching the Shopify status shape.
+        Fetch order status from Comez (doc §3.4–§3.7).
+        Prefers `GET /api/store/orders/:id` (partner token) or `POST /user/home/getorderdetails`
+        because `getordersummary` omits tracking, courier, delivery_status, and date.
+        Falls back to `getordersummary` only when detail lookup fails.
         """
         clean_id = re.sub(r"^#\s*", "", (order_id or "").strip())
         clean_id = re.sub(r"^ORD[-\s]*", "", clean_id, flags=re.IGNORECASE).strip()
@@ -307,7 +484,35 @@ class ComezService:
 
         try:
             async with httpx.AsyncClient(timeout=timeout_s) as client:
-                # Prefer summary by display / gateway order id
+                # 1. Partner API detail (when using cmz_st_ token)
+                if ComezService.is_partner_token(access_token):
+                    partner_resp = await client.get(
+                        f"{ComezService._store_api_base()}/orders/{quote(clean_id, safe='')}",
+                        headers=headers,
+                    )
+                    if partner_resp.status_code in (200, 201):
+                        pdata = (partner_resp.json() or {}).get("data") or {}
+                        porders = pdata.get("orders") or []
+                        if isinstance(porders, list) and porders:
+                            return ComezService._format_order_detail_rows(
+                                porders, clean_id, "partner_orders_detail"
+                            )
+
+                # 2. Preferred User API detail (has tracking, courier, delivery_status, date)
+                detail_resp = await client.post(
+                    f"{base}/getorderdetails",
+                    json={"id": clean_id},
+                    headers=headers,
+                )
+                if detail_resp.status_code in (200, 201):
+                    data = (detail_resp.json() or {}).get("data") or {}
+                    orders = data.get("orders") or []
+                    if isinstance(orders, list) and orders:
+                        return ComezService._format_order_detail_rows(
+                            orders, clean_id, "getorderdetails"
+                        )
+
+                # 3. Fallback: getordersummary (accepts gateway order_id too, lacks tracking)
                 summary_resp = await client.post(
                     f"{base}/getordersummary",
                     json={"order_id": clean_id},
@@ -317,6 +522,7 @@ class ComezService:
                     data = (summary_resp.json() or {}).get("data") or {}
                     shipping = data.get("shipping") or {}
                     cart = data.get("cart") or {}
+                    payment = data.get("payment") or {}
                     details = shipping.get("orderDetails") or {}
                     cart_items = cart.get("cartItems") or []
                     line_items = []
@@ -325,7 +531,10 @@ class ComezService:
                             continue
                         title = row.get("product_name") or "Product"
                         variant = row.get("varaint_name") or row.get("variant_name") or ""
-                        qty = int(row.get("quantity") or 0)
+                        try:
+                            qty = int(float(row.get("quantity") or 0))
+                        except (TypeError, ValueError):
+                            qty = 0
                         line = f"{title} ({variant})" if variant else title
                         line_items.append({
                             "title": title,
@@ -334,119 +543,36 @@ class ComezService:
                             "display_line": f"{line} × {qty}" if qty else line,
                         })
                     order_number = details.get("orderNumber") or shipping.get("orderId") or clean_id
+                    total_val = payment.get("final_amount") or cart.get("cartTotal")
+                    fin_status = ComezService._normalize_payment_status(payment.get("payment_status"))
+                    shipping_obj = {
+                        "fulfillments": [],
+                        "summary_lines": [
+                            f"Order {order_number} · total {total_val} INR",
+                        ],
+                    }
                     return {
                         "found": True,
                         "order_name": f"#{order_number}" if not str(order_number).startswith("#") else str(order_number),
-                        "fulfillment_status": None,
-                        "financial_status": "paid",
+                        "id": order_number,
+                        "fulfillment_status": "unfulfilled",
+                        "financial_status": fin_status,
+                        "total_price": total_val,
+                        "currency": "INR",
+                        "created_at": "",
+                        "updated_at": "",
                         "created_at_relative": "recently",
                         "line_items": line_items,
-                        "shipping_payload": {
-                            "fulfillments": [],
-                            "summary_lines": [
-                                f"Order {order_number} · total {cart.get('cartTotal')}",
-                            ],
-                        },
+                        "shipping": shipping_obj,
+                        "shipping_payload": shipping_obj,
                         "customer_email": details.get("email"),
                         "raw_source": "getordersummary",
                     }
 
-                # Fallback: line-item details
-                detail_resp = await client.post(
-                    f"{base}/getorderdetails",
-                    json={"id": clean_id},
-                    headers=headers,
-                )
-                if detail_resp.status_code not in (200, 201):
-                    # Legacy editor endpoint
-                    editor_url = f"{settings.comez_base_url.rstrip('/')}/editor/ecommerce/getorderdetails"
-                    try:
-                        numeric_id = int(clean_id)
-                    except ValueError:
-                        return {
-                            "found": False,
-                            "message": "Order not found",
-                            "order_name": order_id,
-                        }
-                    detail_resp = await client.post(
-                        editor_url,
-                        json={"id": numeric_id},
-                        headers=headers,
-                    )
-
-                if detail_resp.status_code not in (200, 201):
-                    return {
-                        "found": False,
-                        "message": "Order not found or access unauthorized",
-                        "order_name": order_id,
-                    }
-
-                data = (detail_resp.json() or {}).get("data") or {}
-                orders = data.get("orders") or []
-                if not orders:
-                    return {"found": False, "message": "Order not found", "order_name": order_id}
-
-                main_order = orders[0]
-                line_items = []
-                for row in orders:
-                    qty = int(row.get("quantity") or 0)
-                    item_name = row.get("product_name") or row.get("name") or "Product"
-                    variant_name = row.get("variant_name") or ""
-                    line = f"{item_name} ({variant_name})" if variant_name else item_name
-                    line_items.append({
-                        "title": item_name,
-                        "quantity": qty,
-                        "variant_title": variant_name,
-                        "display_line": f"{line} × {qty}" if qty else line,
-                    })
-
-                delivery_status = main_order.get("delivery_status") or "pending"
-                payment_status = (
-                    main_order.get("payment_status")
-                    or main_order.get("payment_satus")
-                    or "unpaid"
-                )
-                tracking_id = main_order.get("tracking_id")
-                courier = main_order.get("courier_company_name")
-                summary_lines = []
-                if tracking_id:
-                    courier_part = f" · {courier}" if courier else ""
-                    summary_lines.append(
-                        f"Shipping status: {str(delivery_status).capitalize()}{courier_part} · Tracking: {tracking_id}"
-                    )
-
                 return {
-                    "found": True,
-                    "order_name": f"#{clean_id}",
-                    "fulfillment_status": (
-                        "fulfilled"
-                        if delivery_status == "delivered"
-                        else "partial"
-                        if delivery_status == "shipped"
-                        else None
-                    ),
-                    "financial_status": (
-                        "paid"
-                        if str(payment_status).lower() in ["paid", "success", "completed"]
-                        else "unpaid"
-                    ),
-                    "created_at_relative": "recently",
-                    "line_items": line_items,
-                    "shipping_payload": {
-                        "fulfillments": [
-                            {
-                                "status": delivery_status,
-                                "tracking_company": courier,
-                                "tracking_number": tracking_id,
-                                "summary_line": summary_lines[0]
-                                if summary_lines
-                                else f"Status: {delivery_status}",
-                            }
-                        ]
-                        if tracking_id or delivery_status
-                        else [],
-                        "summary_lines": summary_lines,
-                    },
+                    "found": False,
+                    "message": "Order not found or access unauthorized",
+                    "order_name": order_id,
                 }
 
         except Exception as e:
@@ -587,18 +713,47 @@ class ComezService:
                 if not isinstance(c, dict):
                     continue
                 reduction = (c.get("reduction_method") or "").lower()
-                value = c.get("percentage") if reduction == "percentage" else c.get("amount")
-                out.append({
+                dtype = (c.get("discount_type") or "").lower()
+                if "free shipping" in dtype:
+                    logical_type = "free_shipping"
+                    value = None
+                elif reduction == "percentage":
+                    logical_type = "percentage"
+                    value = c.get("percentage")
+                elif reduction in ("price", "amount"):
+                    logical_type = "amount"
+                    value = c.get("amount")
+                else:
+                    logical_type = reduction or dtype or "coupon"
+                    value = c.get("percentage") if c.get("percentage") is not None else c.get("amount")
+
+                scope = c.get("scope") or {}
+                entitled_product_ids: list[str] = []
+                for p in scope.get("products") or []:
+                    if isinstance(p, dict) and p.get("product_id") is not None:
+                        entitled_product_ids.append(f"comez_{p['product_id']}")
+                entitled_collection_ids = [
+                    str(col["collection_id"])
+                    for col in (scope.get("collections") or [])
+                    if isinstance(col, dict) and col.get("collection_id") is not None
+                ]
+                min_price = ComezService._parse_money(c.get("minimum_price"))
+                row: dict[str, Any] = {
                     "code": c.get("code"),
                     "title": c.get("title") or c.get("code"),
-                    "type": reduction or c.get("discount_type"),
+                    "type": logical_type,
                     "value": value,
                     "currency": "INR",
-                    "minimum_price": c.get("minimum_price"),
+                    "minimum_price": min_price,
                     "description": c.get("description"),
-                    "scope": c.get("scope") or {},
+                    "scope": scope,
+                    "entitled_product_ids": entitled_product_ids,
+                    "entitled_collection_ids": entitled_collection_ids,
                     "raw": c,
-                })
+                }
+                if min_price is not None:
+                    row["minimum_subtotal"] = {"amount": min_price, "currency_code": "INR"}
+                out.append(row)
             return out
         except Exception as e:
             print(f"⚠️ Comez get_active_coupons error: {e}")
@@ -613,8 +768,10 @@ class ComezService:
         except (TypeError, ValueError):
             quantity = 0
 
+        # Doc §5.6: `effective_price` / `catalog_price` are UNIT prices;
+        # `final_price` and `amount` on Comez Finalcart rows are LINE totals.
         unit: float | None = None
-        for key in ("final_price", "special_price", "amount", "price", "v_price"):
+        for key in ("effective_price", "catalog_price", "special_price", "price", "v_price", "final_price", "amount"):
             raw = row.get(key)
             if raw is None or raw == "":
                 continue
@@ -622,8 +779,9 @@ class ComezService:
                 parsed = float(raw)
             except (TypeError, ValueError):
                 continue
-            # `amount` on Comez lines is often line total (unit * qty)
-            if key == "amount" and quantity > 0:
+            if key == "special_price" and parsed <= 0:
+                continue
+            if key in ("final_price", "amount") and quantity > 0:
                 unit = parsed / quantity
             else:
                 unit = parsed
@@ -793,25 +951,21 @@ class ComezService:
                     headers=headers,
                 )
             body = resp.json() if resp.content else {}
-            if resp.status_code in (200, 201) and (body.get("status") in (200, 201, None) or body.get("data") is None):
-                # Success envelope often has data: null
-                if resp.status_code in (200, 201) and body.get("status", 201) not in (400, 404, 500):
-                    if body.get("status") == 400 or (isinstance(body.get("message"), str) and "not available" in body["message"].lower()):
-                        return {
-                            "available": False,
-                            "variant_id": variant_id,
-                            "quantity": quantity,
-                            "message": body.get("message") or "Stock not available",
-                            "stock_quantity": None,
-                        }
-                    return {
-                        "available": True,
-                        "variant_id": variant_id,
-                        "quantity": quantity,
-                        "message": None,
-                        "stock_quantity": None,
-                    }
-            msg = body.get("message") or f"Stock check failed ({resp.status_code})"
+            if resp.status_code == 200 and body.get("status") in (200, None) and not body.get("error"):
+                # Doc §2.1: success returns {"status": 200} with no `data` field.
+                return {
+                    "available": True,
+                    "variant_id": variant_id,
+                    "quantity": quantity,
+                    "message": None,
+                    "stock_quantity": None,
+                }
+            err_obj = body.get("error") if isinstance(body.get("error"), dict) else {}
+            msg = (
+                err_obj.get("message")
+                or body.get("message")
+                or f"Stock check failed ({resp.status_code})"
+            )
             return {
                 "available": False,
                 "variant_id": variant_id,
@@ -1122,10 +1276,16 @@ class ComezService:
         # multipart: drop JSON content-type
         headers.pop("Content-Type", None)
         url = f"{ComezService._user_base()}/createreturn"
+        # Doc §4.1/§4.3: refunds.type DB enum only allows return | refund | exchange.
+        normalized_type = (return_type or "return").strip().lower()
+        if normalized_type == "replace":
+            normalized_type = "exchange"
+        if normalized_type not in ("return", "refund", "exchange"):
+            normalized_type = "return"
         files = {
             "order_id": (None, str(order_id)),
             "variant_id": (None, str(variant_id)),
-            "type": (None, return_type or "return"),
+            "type": (None, normalized_type),
             "description": (None, description or ""),
         }
         try:
@@ -1314,10 +1474,34 @@ class ComezService:
             sections = []
             if isinstance(page, dict):
                 sections = page.get("sections") or []
+            # Doc §1.8: policy pages return data.html as array of {id, body, store_id};
+            # custom pages store content inside page.sections[].settings.bodyHtml.
+            html_out = None
+            raw_html = data.get("html") if isinstance(data, dict) else None
+            if isinstance(raw_html, str) and raw_html.strip():
+                html_out = raw_html
+            elif isinstance(raw_html, list):
+                chunks = [
+                    r.get("body") or r.get("content") or ""
+                    for r in raw_html
+                    if isinstance(r, dict)
+                ]
+                joined = "\n\n".join(c for c in chunks if c and str(c).strip())
+                if joined:
+                    html_out = joined
+            if not html_out and isinstance(sections, list):
+                for sec in sections:
+                    if not isinstance(sec, dict):
+                        continue
+                    settings_obj = sec.get("settings") if isinstance(sec.get("settings"), dict) else {}
+                    body_html = settings_obj.get("bodyHtml") or sec.get("bodyHtml")
+                    if isinstance(body_html, str) and body_html.strip():
+                        html_out = body_html
+                        break
             return {
                 "path": path,
                 "page": page,
-                "html": data.get("html") if isinstance(data, dict) else None,
+                "html": html_out,
                 "sections": sections,
                 "raw": data,
             }
@@ -1331,6 +1515,7 @@ class ComezService:
         "shipping": "getshipingpolicy",
         "terms": "getterms",
         "disclaimer": "getdisclaimer",
+        "privacy": "getdisclaimer",
         "about": "getactiveabout",
     }
 
@@ -1345,6 +1530,17 @@ class ComezService:
         timeout_s: float = 15.0,
     ) -> dict[str, Any]:
         key = (kind or "").strip().lower()
+        # Doc §1.9: /user/home/getactiveabout is removed/broken; use CMS page fallback.
+        if key == "about":
+            page = await ComezService.get_page(
+                store_name,
+                "/pages/about-us",
+                access_token=access_token,
+                custom_domain=custom_domain,
+                x_store=x_store,
+                timeout_s=timeout_s,
+            )
+            return {"kind": kind, "html": page.get("html"), "raw": page.get("raw")}
         endpoint = ComezService._POLICY_ENDPOINTS.get(key)
         if not endpoint:
             return {"kind": kind, "html": None, "message": f"Unknown policy kind: {kind}"}
@@ -1364,6 +1560,18 @@ class ComezService:
             data = (resp.json() or {}).get("data")
             if isinstance(data, str):
                 return {"kind": kind, "html": data}
+            # Doc §1.9: policy endpoints return array of { id, body, store_id }.
+            if isinstance(data, list):
+                chunks = [
+                    r.get("body") or r.get("content") or r.get("description") or ""
+                    for r in data
+                    if isinstance(r, dict)
+                ]
+                html = "\n\n".join(c for c in chunks if c and str(c).strip()) or None
+                return {"kind": kind, "html": html, "raw": data}
+            if isinstance(data, dict):
+                html = data.get("body") or data.get("content") or data.get("description") or None
+                return {"kind": kind, "html": html, "raw": data}
             return {"kind": kind, "html": None, "raw": data}
         except Exception as e:
             print(f"⚠️ Comez get_policy error: {e}")

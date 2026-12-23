@@ -79,6 +79,10 @@ class Settings(BaseSettings):
     semantic_min_similarity: float = Field(default=0.65)
     # Product image embeddings (visual search). Backfilled after catalog sync.
     image_embedding_enabled: bool = Field(default=True)
+    # Also generate a visible-only visual description from the product photo,
+    # append it to store_knowledge.content, and refresh store_knowledge.embedding
+    # so text/keyword search works even when merchant descriptions are sparse.
+    image_visual_enrichment_enabled: bool = Field(default=True)
     image_embedding_concurrency: int = Field(default=3)
     image_embedding_batch_size: int = Field(default=100)
     # Vision rerank of visual-search candidates (top image-embedding hits).
@@ -101,6 +105,7 @@ class Settings(BaseSettings):
     shopify_api_version: str = Field(default="2024-01")
     shopify_callback_domain: str = Field(default="")  # e.g. https://your-app.com
     comez_base_url: str = Field(default="http://localhost:3005")
+    comez_image_bucket_url: str = Field(default="")  # e.g. https://cdn.comez.in (optional)
 
 
     class Config:

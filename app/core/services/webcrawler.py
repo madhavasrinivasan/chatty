@@ -256,6 +256,62 @@ class Services():
             print(f"⚠️ Visual tagging error: {e}", flush=True)
             return ""
 
+    _VISUAL_APPEARANCE_MARKER = "Visual appearance:"
+
+    @staticmethod
+    def merge_visual_description(content: str, visual_description: str | None) -> str:
+        """Idempotently attach a visible-only visual description to product content."""
+        base = (content or "").strip()
+        marker = Services._VISUAL_APPEARANCE_MARKER
+        if marker in base:
+            base = base.split(marker, 1)[0].rstrip()
+        desc = (visual_description or "").strip()
+        if not desc:
+            return base
+        desc_clean = desc.rstrip(".")
+        return f"{base} {marker} {desc_clean}.".strip()
+
+    @staticmethod
+    async def describe_product_image_for_catalog(
+        image_bytes: bytes,
+        mime_type: str = "image/jpeg",
+        title: str = "",
+    ) -> str:
+        """
+        Generate a concise, strictly visible-only catalog description from a product photo.
+        Enriches store_knowledge.content (for BM25 + text vector + synthesis) without
+        hallucinating invisible specs (fabric %, GSM, dimensions, or price).
+        """
+        if not image_bytes:
+            return ""
+        try:
+            client = _get_client()
+            part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+            title_hint = f"Product title (context only): {title.strip()}\n" if (title or "").strip() else ""
+            prompt = (
+                "You are an e-commerce catalog indexer. "
+                f"{title_hint}"
+                "Describe ONLY what is clearly visible in this product photo in 15 to 30 words "
+                "for search indexing: product/garment type, primary and secondary colors, pattern or print, "
+                "style/silhouette (e.g. sleeveless, crew neck, cropped, ethnic, minimalist), visible finish/texture "
+                "(e.g. matte, glossy, woven, knitted, wooden, metallic), and notable visible details "
+                "(e.g. embroidery, buttons, pockets, graphic motifs). "
+                "STRICT: Never guess invisible specs such as exact material percentages, GSM, dimensions, "
+                "care instructions, or prices. Output plain text only, no markdown, no bullets, no preamble."
+            )
+            response = await asyncio.to_thread(
+                client.models.generate_content,
+                model=settings.gemini_router_model or "gemini-2.5-flash-lite",
+                contents=[part, prompt],
+            )
+            desc = " ".join((getattr(response, "text", "") or "").split()).strip()
+            if desc:
+                print(f"👁️ Catalog visual enrichment ({title[:30]!r}): {desc!r}", flush=True)
+            return desc
+        except Exception as e:
+            print(f"⚠️ Catalog visual enrichment error: {e}", flush=True)
+            return ""
+
     @staticmethod
     async def resolve_image_bytes(
         image_bytes: bytes | None = None,
@@ -276,7 +332,7 @@ class Services():
             if "cdn.shopify.com" in fetch_url and "?" not in fetch_url:
                 fetch_url = f"{fetch_url}?width=300"
 
-            async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
                 resp = await client.get(fetch_url)
                 if resp.status_code == 200:
                     content_type = resp.headers.get("content-type", "").lower()
@@ -593,14 +649,43 @@ You are a helpful AI assistant answering questions using ONLY the provided conte
     @staticmethod
     async def insert_products_to_database(products_list: list, chatbot_id: int):
         try:
-            # print(f"Products list: {products_list}")
+            if not products_list:
+                return
+            controller = AdminDbContoller()
+            # Preserve existing visual_description when a product's image_url hasn't changed,
+            # so re-syncs keep visual enrichment in both content and text embedding without re-calling Vision.
+            existing_visuals: dict[str, tuple[str, str]] = {}
+            try:
+                store = await controller.find_one_ecom_store(chatbot_id=chatbot_id)
+                if store:
+                    pids = [
+                        str(p.get("shopify_product_id") or "")
+                        for p in products_list
+                        if p.get("shopify_product_id")
+                    ]
+                    if pids:
+                        existing_visuals = await controller.fetch_existing_visual_descriptions(
+                            int(store.id), pids
+                        )
+            except Exception as vis_err:
+                print(f"⚠️ Preserving visual descriptions skipped: {vis_err}", flush=True)
+
             content_blob_array = []
             for product in products_list:
-                content_blob_array.append(product.get("content", ""))
+                pid = str(product.get("shopify_product_id") or "")
+                img_url = str(product.get("image_url") or "")
+                base_content = product.get("content", "")
+                if pid in existing_visuals:
+                    prev_url, prev_vis = existing_visuals[pid]
+                    if prev_vis and prev_url == img_url:
+                        base_content = Services.merge_visual_description(base_content, prev_vis)
+                        product["content"] = base_content
+                content_blob_array.append(base_content)
+
             embeddings = await Services.vectiriseproductblob(content_blob_array)
             for product, embedding in zip(products_list, embeddings):
                 product["embedding"] = embedding
-            await AdminDbContoller().insert_products_to_database(products_list, chatbot_id)
+            await controller.insert_products_to_database(products_list, chatbot_id)
                
 
         except Exception as e:

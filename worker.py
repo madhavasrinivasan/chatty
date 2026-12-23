@@ -100,7 +100,7 @@ async def _process_one_task(controller: AdminDbContoller, task):
                     f"Image embedding batch {batch + 1}: {result}",
                     flush=True,
                 )
-                if not result.get("remaining") or not result.get("processed"):
+                if not result.get("remaining") or not result.get("processed") or not result.get("updated"):
                     break
             await controller.update_background_task_status(
                 task.id,

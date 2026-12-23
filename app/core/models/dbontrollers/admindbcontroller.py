@@ -517,11 +517,16 @@ class AdminDbContoller:
                 image_url = EXCLUDED.image_url,
                 variant_data = EXCLUDED.variant_data,
                 embedding = EXCLUDED.embedding,
-                -- Re-embed the new image lazily when the product image changes.
+                -- Re-embed and re-describe the new image lazily when the product image changes.
                 image_embedding = CASE
                     WHEN store_knowledge.image_url IS DISTINCT FROM EXCLUDED.image_url
                     THEN NULL
                     ELSE store_knowledge.image_embedding
+                END,
+                visual_description = CASE
+                    WHEN store_knowledge.image_url IS DISTINCT FROM EXCLUDED.image_url
+                    THEN NULL
+                    ELSE store_knowledge.visual_description
                 END,
                 content_hash = EXCLUDED.content_hash,
                 product_type = EXCLUDED.product_type,
@@ -619,19 +624,54 @@ class AdminDbContoller:
             print(f"Error insert_store_knowledge_raw: {e}")
             raise ApplicationError.InternalServerError("Cannot insert store_knowledge")
 
-    async def fetch_products_missing_image_embedding(
-        self, store_id: int, limit: int = 100
-    ) -> list[dict]:
-        """Products with an image but no visual embedding yet."""
+    async def fetch_existing_visual_descriptions(
+        self, store_id: int, product_ids: list[str]
+    ) -> dict[str, tuple[str, str]]:
+        """Map shopify_product_id -> (image_url, visual_description) for existing enriched rows."""
+        if not product_ids:
+            return {}
         rows = await self.connection.execute_query_dict(
             """
-            SELECT id, title, image_url
+            SELECT shopify_product_id, coalesce(image_url, '') AS image_url, visual_description
+            FROM store_knowledge
+            WHERE store_id = $1
+              AND shopify_product_id = ANY($2::text[])
+              AND visual_description IS NOT NULL
+              AND visual_description <> ''
+            """,
+            [store_id, product_ids],
+        )
+        out: dict[str, tuple[str, str]] = {}
+        for r in rows or []:
+            pid = str(r.get("shopify_product_id") or "")
+            if pid:
+                out[pid] = (str(r.get("image_url") or ""), str(r.get("visual_description") or ""))
+        return out
+
+    async def fetch_products_missing_image_embedding(
+        self,
+        store_id: int,
+        limit: int = 100,
+        *,
+        include_visual_enrichment: bool = True,
+    ) -> list[dict]:
+        """Products with an image that still need image_embedding and/or visual_description."""
+        missing_clause = (
+            "(image_embedding IS NULL OR visual_description IS NULL)"
+            if include_visual_enrichment
+            else "image_embedding IS NULL"
+        )
+        rows = await self.connection.execute_query_dict(
+            f"""
+            SELECT id, title, content, image_url,
+                   (image_embedding IS NOT NULL) AS has_image_embedding,
+                   visual_description
             FROM store_knowledge
             WHERE store_id = $1
               AND data_type = 'product'
               AND image_url IS NOT NULL
               AND image_url <> ''
-              AND image_embedding IS NULL
+              AND {missing_clause}
             ORDER BY id
             LIMIT $2
             """,
@@ -653,16 +693,62 @@ class AdminDbContoller:
             [json.dumps(list(embedding)), row_id],
         )
 
-    async def count_products_missing_image_embedding(self, store_id: int) -> int:
+    async def update_product_visual_enrichment(
+        self,
+        row_id: int,
+        *,
+        image_embedding: list[float] | None = None,
+        visual_description: str | None = None,
+        enriched_content: str | None = None,
+        text_embedding: list[float] | None = None,
+    ) -> None:
+        """Atomically persist pure image_embedding + visual_description + enriched content/text embedding."""
+        sets: list[str] = []
+        params: list[Any] = []
+        idx = 1
+
+        if image_embedding:
+            sets.append(f"image_embedding = ${idx}::vector")
+            params.append(json.dumps(list(image_embedding)))
+            idx += 1
+        if visual_description is not None:
+            sets.append(f"visual_description = ${idx}")
+            params.append(visual_description)
+            idx += 1
+        if enriched_content is not None:
+            sets.append(f"content = ${idx}")
+            params.append(enriched_content)
+            idx += 1
+        if text_embedding:
+            sets.append(f"embedding = ${idx}::vector")
+            params.append(json.dumps(list(text_embedding)))
+            idx += 1
+
+        if not sets:
+            return
+        params.append(row_id)
+        await self.connection.execute_query(
+            f"UPDATE store_knowledge SET {', '.join(sets)} WHERE id = ${idx}",
+            params,
+        )
+
+    async def count_products_missing_image_embedding(
+        self, store_id: int, *, include_visual_enrichment: bool = True
+    ) -> int:
+        missing_clause = (
+            "(image_embedding IS NULL OR visual_description IS NULL)"
+            if include_visual_enrichment
+            else "image_embedding IS NULL"
+        )
         rows = await self.connection.execute_query_dict(
-            """
+            f"""
             SELECT COUNT(*)::int AS count
             FROM store_knowledge
             WHERE store_id = $1
               AND data_type = 'product'
               AND image_url IS NOT NULL
               AND image_url <> ''
-              AND image_embedding IS NULL
+              AND {missing_clause}
             """,
             [store_id],
         )

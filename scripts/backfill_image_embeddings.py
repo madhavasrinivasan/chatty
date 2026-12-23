@@ -35,7 +35,7 @@ async def main() -> None:
             )
             total_updated += int(result.get("updated", 0))
             print(f"batch={batch + 1} result={result}", flush=True)
-            if not result.get("remaining") or not result.get("processed"):
+            if not result.get("remaining") or not result.get("processed") or not result.get("updated"):
                 break
     finally:
         await close_db()

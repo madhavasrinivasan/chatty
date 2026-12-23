@@ -228,6 +228,10 @@ async def _upgrade_store_knowledge_vector_search():
         """)
         await conn.execute_query("""
             ALTER TABLE store_knowledge
+            ADD COLUMN IF NOT EXISTS visual_description TEXT;
+        """)
+        await conn.execute_query("""
+            ALTER TABLE store_knowledge
             ADD COLUMN IF NOT EXISTS content_tsv tsvector
             GENERATED ALWAYS AS (to_tsvector('english', coalesce(content, ''))) STORED;
         """)
