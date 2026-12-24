@@ -1161,39 +1161,61 @@ class  AppController:
         _t1 = _time.perf_counter()
         print(f"  ⏱️ [CTRL] Store lookup + subscription: {_t1 - _t0:.2f}s")
 
-        result = await ai_process_user_query(
-            message=request.message,
-            chat_history=chat_history,
-            pre_fetched_orders=pre_fetched,
-            store_dna=store_dna,
-            subscription_plan=subscription_plan,
-            store_name=store.store_name if store else None,
-            access_token=store.access_token if store else None,
-            user_facts=user_facts,
-            order_history=order_history,
-            previous_session_history=previous_session_history,
-            store_type=store.store_type if store else None,
-            store=store,
-            store_id=store_id,
-            cart_items=request.cart_items,
+        user_has_image = bool(request.image_url or request.image_base64)
+        user_msg = (request.message or "").strip()
+        generic_phrases = {
+            "", "find this", "find it", "find this product", "find this item", "search this",
+            "search it", "search this product", "similar to this", "like this", "what is this",
+            "find", "search", "show me this", "show this", "show it", "can you find this",
+            "look for this", "find similar", "find matching", "is this available",
+            "get this", "get it", "buy this", "check this", "this", "this one",
+        }
+        is_generic_image = user_has_image and (
+            user_msg.lower().strip(".,!?:") in generic_phrases
         )
+
+        if is_generic_image:
+            # Skip text router + QueryExpander for pure photo uploads (saves 1-2s
+            # and avoids wasted Gemini quota on phrases like "find it").
+            result = {
+                "route": "HYBRID_SEARCH",
+                "search_payload": {},
+                "intents": {"needs_products": True, "needs_knowledge": False},
+                "discounts": [],
+                "wants_discounts": False,
+                "token_usage": None,
+            }
+        else:
+            result = await ai_process_user_query(
+                message=request.message,
+                chat_history=chat_history,
+                pre_fetched_orders=pre_fetched,
+                store_dna=store_dna,
+                subscription_plan=subscription_plan,
+                store_name=store.store_name if store else None,
+                access_token=store.access_token if store else None,
+                user_facts=user_facts,
+                order_history=order_history,
+                previous_session_history=previous_session_history,
+                store_type=store.store_type if store else None,
+                store=store,
+                store_id=store_id,
+                cart_items=request.cart_items,
+            )
         _t2 = _time.perf_counter()
         print(f"  ⏱️ [CTRL] Unified Router+Expander (LLM #1): {_t2 - _t1:.2f}s  |  route={result.get('route')}")
         print(f"Result: {result}")
 
-        user_has_image = bool(request.image_url or request.image_base64)
         image_query_bytes: bytes | None = None
+        image_query_mime: str | None = None
         image_user_modifier = ""
         if user_has_image:
             result["route"] = "HYBRID_SEARCH"
             sp = result.setdefault("search_payload", {})
-            sp["query_image_url"] = request.image_url
-            sp["query_image_base64"] = request.image_base64
             sp["search_scope"] = "products"
             rerank_k = int(getattr(settings, "image_rerank_candidates", 15) or 15)
             sp["limit"] = max(int(sp.get("limit") or 5), rerank_k)
 
-            user_msg = (request.message or "").strip()
             try:
                 from app.core.services.webcrawler import Services
 
@@ -1224,18 +1246,11 @@ class  AppController:
                         else:
                             mime_type = "image/jpeg"
                     image_query_bytes = img_bytes
-                    sp["query_image_bytes"] = img_bytes
-                    sp["query_image_mime"] = mime_type
+                    image_query_mime = mime_type
             except Exception as img_err:
                 print(f"⚠️ Query image decode skipped: {img_err}", flush=True)
 
-            generic_phrases = {
-                "", "find this", "find this product", "find this item", "search this",
-                "search this product", "similar to this", "like this", "what is this",
-                "find", "search", "show me this", "can you find this", "look for this",
-                "find similar", "find matching", "is this available",
-            }
-            is_generic = user_msg.lower().strip(".,!?:") in generic_phrases
+            is_generic = is_generic_image
 
             # Image + policy/FAQ follow-up ("find this, what is the shipping
             # policy?") is a compound request: visual product search AND
@@ -1279,8 +1294,8 @@ class  AppController:
                 sp["sort_order"] = None
 
             # Use pure image-only vector retrieval (no caption text dilution, no
-            # 10-word AND keyword query). Vision Rerank handles fine visual matching
-            # and any user modifier directly on the candidate product thumbnails.
+            # 10-word AND keyword query). Keep raw bytes/base64 out of result["search_payload"]
+            # so FastAPI JSON serialization never fails on binary bytes.
             sp["semantic_context"] = ""
             sp["search_keywords"] = ""
             sp["keywords"] = ""
@@ -1288,7 +1303,8 @@ class  AppController:
 
             print(
                 f"🖼️ [CTRL] Image search -> pure image vector (candidates={sp['limit']}, "
-                f"is_generic={is_generic}, modifier={image_user_modifier!r})",
+                f"is_generic={is_generic}, modifier={image_user_modifier!r}, "
+                f"bytes={len(image_query_bytes) if image_query_bytes else 0}, mime={image_query_mime})",
                 flush=True,
             )
 
@@ -1461,10 +1477,19 @@ class  AppController:
                         f"{len(rows)} rows  |  {len(knowledge_rows)} knowledge rows  |  trace={result.get('tool_trace')}"
                     )
                 elif result.get("search_payload"):
+                    exec_payload = dict(result["search_payload"])
+                    if user_has_image:
+                        if image_query_bytes:
+                            exec_payload["query_image_bytes"] = image_query_bytes
+                            exec_payload["query_image_mime"] = image_query_mime
+                        elif request.image_base64:
+                            exec_payload["query_image_base64"] = request.image_base64
+                        if request.image_url:
+                            exec_payload["query_image_url"] = request.image_url
                     if wants_knowledge and knowledge_payload:
                         # Multi-intent: fetch products and policies concurrently.
                         _fetch = await asyncio.gather(
-                            execute_search(store_id=store_id, payload=result["search_payload"]),
+                            execute_search(store_id=store_id, payload=exec_payload),
                             execute_search(store_id=store_id, payload=knowledge_payload),
                             return_exceptions=True,
                         )
@@ -1486,7 +1511,7 @@ class  AppController:
                             f"{len(knowledge_rows)} knowledge rows"
                         )
                     else:
-                        rows = await execute_search(store_id=store_id, payload=result["search_payload"])
+                        rows = await execute_search(store_id=store_id, payload=exec_payload)
                         _t_db_end = _time.perf_counter()
                         print(f"  ⏱️ [CTRL] DB Search (execute_search): {_t_db_end - _t_db_start:.2f}s  |  {len(rows)} rows")
                 else:
@@ -1591,7 +1616,7 @@ class  AppController:
                     max_retries = int(getattr(settings, "extended_thinking_max_retries", 3) or 3)
                     synth_budget = (
                         int(getattr(settings, "gemini_extended_thinking_budget", -1))
-                        if extended_thinking
+                        if (extended_thinking and not user_has_image)
                         else None
                     )
 
@@ -1642,7 +1667,10 @@ class  AppController:
                             f"(LLM #2 + variant + inventory): {_t_synth_end - _t_synth_start:.2f}s"
                         )
 
-                        if not extended_thinking:
+                        # Never run text-only QueryExpander retries on visual search:
+                        # phrases like "find it" have no catalog keywords and would
+                        # overwrite the image search results with 0 rows.
+                        if not extended_thinking or user_has_image:
                             break
 
                         quality = await evaluate_answer_quality(

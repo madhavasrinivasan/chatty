@@ -729,7 +729,11 @@ Output ONLY valid JSON, no markdown code block.
             suggested_actions=data.get("suggested_actions") or [],
             action=data.get("action"),
         )
-    except Exception:
+    except Exception as syn_llm_err:
+        print(
+            f"⚠️ Synthesis LLM failed (model={MODEL}, budget={budget}, visual={visual_search}): {syn_llm_err}",
+            flush=True,
+        )
         llm_output = LLMSynthesisOutput(
             general_answer="I couldn't process that. Please try rephrasing.",
             urls=[],
