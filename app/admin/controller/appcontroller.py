@@ -1183,39 +1183,52 @@ class  AppController:
 
         user_has_image = bool(request.image_url or request.image_base64)
         image_query_bytes: bytes | None = None
+        image_user_modifier = ""
         if user_has_image:
             result["route"] = "HYBRID_SEARCH"
             sp = result.setdefault("search_payload", {})
             sp["query_image_url"] = request.image_url
             sp["query_image_base64"] = request.image_base64
             sp["search_scope"] = "products"
-            # Visual search is recall-sensitive: ask for more candidates than a
-            # normal text query, since clothing catalogs contain near-duplicates.
-            sp["limit"] = max(int(sp.get("limit") or 5), 8)
+            rerank_k = int(getattr(settings, "image_rerank_candidates", 15) or 15)
+            sp["limit"] = max(int(sp.get("limit") or 5), rerank_k)
 
             user_msg = (request.message or "").strip()
-            visual_desc = ""
             try:
                 from app.core.services.webcrawler import Services
 
                 img_bytes = None
-                mime_type = "image/jpeg"
+                mime_type = None
                 if request.image_base64:
                     b64 = str(request.image_base64)
                     if "," in b64:
-                        b64 = b64.split(",", 1)[1]
+                        header_part, b64 = b64.split(",", 1)
+                        hl = header_part.lower()
+                        if "image/png" in hl:
+                            mime_type = "image/png"
+                        elif "image/webp" in hl:
+                            mime_type = "image/webp"
+                        elif "image/jpeg" in hl:
+                            mime_type = "image/jpeg"
                     img_bytes = base64.b64decode(b64)
                 elif request.image_url:
                     img_bytes, mime_type = await Services.resolve_image_bytes(
                         None, request.image_url
                     )
                 if img_bytes:
+                    if not mime_type:
+                        if img_bytes.startswith(b"\x89PNG"):
+                            mime_type = "image/png"
+                        elif img_bytes.startswith(b"RIFF") and b"WEBP" in img_bytes[:16]:
+                            mime_type = "image/webp"
+                        else:
+                            mime_type = "image/jpeg"
                     image_query_bytes = img_bytes
-                    visual_desc = await Services.describe_image_visually(
-                        img_bytes, mime_type=mime_type
-                    )
-            except Exception as visual_err:
-                print(f"⚠️ Visual description skipped: {visual_err}", flush=True)
+                    sp["query_image_bytes"] = img_bytes
+                    sp["query_image_mime"] = mime_type
+            except Exception as img_err:
+                print(f"⚠️ Query image decode skipped: {img_err}", flush=True)
+
             generic_phrases = {
                 "", "find this", "find this product", "find this item", "search this",
                 "search this product", "similar to this", "like this", "what is this",
@@ -1246,34 +1259,36 @@ class  AppController:
                     flush=True,
                 )
 
-            if is_generic:
-                # Pure visual search: use the vision model's structured description
-                # as BOTH the multimodal prompt and keyword seed. This expands
-                # recall beyond the single nearest vector and avoids stale chat
-                # keywords polluting the query.
-                sp["semantic_context"] = visual_desc or ""
-                sp["search_keywords"] = visual_desc or ""
-                sp["keywords"] = visual_desc or ""
-                sp["rrf_weights"] = {"vector_weight": 0.7, "keyword_weight": 0.3}
-            elif knowledge_ask:
-                # Keep the product query visual; the policy text is retrieved in
-                # the separate knowledge branch instead of polluting the catalog
-                # vector/keyword query.
-                sp["semantic_context"] = visual_desc or user_msg
-                sp["search_keywords"] = visual_desc or ""
-                sp["keywords"] = visual_desc or ""
-                sp["rrf_weights"] = {"vector_weight": 0.8, "keyword_weight": 0.2}
+            # Clear stale router filters/sort so prior turns or text-router guesses
+            # never filter out the matching product. Keep explicit price bounds only
+            # when the user typed a non-generic modifier (e.g. "under 1000").
+            prev_filters = sp.get("filters") if isinstance(sp.get("filters"), dict) else {}
+            if is_generic or knowledge_ask:
+                sp["filters"] = {}
+                sp["sort_column"] = None
+                sp["sort_order"] = None
             else:
-                # User provided a specific modifier for this photo (e.g. "in pink", "under 1000")
-                combined = " ".join(part for part in (visual_desc, user_msg) if part).strip()
-                sp["semantic_context"] = combined or user_msg
-                sp["search_keywords"] = combined or user_msg
-                sp["keywords"] = combined or user_msg
-                sp["rrf_weights"] = {"vector_weight": 0.75, "keyword_weight": 0.25}
+                image_user_modifier = user_msg
+                kept_filters: dict = {}
+                if prev_filters.get("price_min") is not None:
+                    kept_filters["price_min"] = prev_filters["price_min"]
+                if prev_filters.get("price_max") is not None:
+                    kept_filters["price_max"] = prev_filters["price_max"]
+                sp["filters"] = kept_filters
+                sp["sort_column"] = None
+                sp["sort_order"] = None
+
+            # Use pure image-only vector retrieval (no caption text dilution, no
+            # 10-word AND keyword query). Vision Rerank handles fine visual matching
+            # and any user modifier directly on the candidate product thumbnails.
+            sp["semantic_context"] = ""
+            sp["search_keywords"] = ""
+            sp["keywords"] = ""
+            sp["rrf_weights"] = {"vector_weight": 1.0, "keyword_weight": 0.0}
 
             print(
-                f"🖼️ [CTRL] Image search -> candidates=8 "
-                f"visual_desc={visual_desc!r} is_generic={is_generic}",
+                f"🖼️ [CTRL] Image search -> pure image vector (candidates={sp['limit']}, "
+                f"is_generic={is_generic}, modifier={image_user_modifier!r})",
                 flush=True,
             )
 
@@ -1488,8 +1503,10 @@ class  AppController:
                         knowledge_rows = rows
                     rows = []
 
-                # Visual search: shortlist by image embedding, then re-rank the
-                # shortlist with Gemini Vision against the shopper's photo.
+                # Visual search: shortlist by pure image embedding, then re-rank the
+                # shortlist with Gemini Vision (`gemini-2.5-flash`) against the photo.
+                # Note: `reranked == []` means Vision explicitly rejected all candidates
+                # (no match in store); `reranked is None` means rerank was skipped/errored.
                 if user_has_image and rows:
                     try:
                         from app.core.services.visual_rerank import (
@@ -1500,8 +1517,9 @@ class  AppController:
                             query_image_bytes=image_query_bytes,
                             query_image_url=request.image_url,
                             candidates=rows,
+                            user_modifier=image_user_modifier,
                         )
-                        if reranked:
+                        if reranked is not None:
                             rows = reranked
                     except Exception as rerank_err:
                         print(
@@ -2707,12 +2725,32 @@ class  AppController:
         )
         api_url = f"{settings.public_api_base_url.rstrip('/')}{api_path}"
         embed_key = chatbot.api_key or ""
+        storefront_url = (getattr(store, "storefront_url", None) or "").strip().rstrip("/") or None
+        shop_domain = ""
+        if storefront_url:
+            shop_domain = storefront_url.replace("https://", "").replace("http://", "").split("/")[0]
+        if not shop_domain:
+            shop_domain = (getattr(store, "store_name", None) or "").strip()
+
+        attrs = [
+            f'  data-api-key="{embed_key}"',
+            f'  data-api-url="{api_url}"',
+            f'  data-header="{bot_name}"',
+        ]
+        if store_type_value == "comez":
+            if shop_domain:
+                attrs.append(f'  data-shop="{shop_domain}"')
+            attrs.append('  data-store-type="comez"')
+            if storefront_url:
+                attrs.append(f'  data-storefront-url="{storefront_url}"')
+        elif store_type_value == "shopify" and shop_domain:
+            attrs.append(f'  data-shop="{shop_domain}"')
+            attrs.append('  data-store-type="shopify"')
+
         snippet = (
-            f'<chatbot-widget\n'
-            f'  data-api-key="{embed_key}"\n'
-            f'  data-api-url="{api_url}"\n'
-            f'  data-header="{bot_name}"\n'
-            f'></chatbot-widget>\n'
+            "<chatbot-widget\n"
+            + "\n".join(attrs)
+            + "\n></chatbot-widget>\n"
             f'<script type="module" src="{settings.widget_script_url}"></script>'
         )
         return APIResponse(
@@ -2722,6 +2760,8 @@ class  AppController:
                 "store_id": store.id,
                 "chatbot_id": chatbot.id,
                 "store_type": store_type_value or None,
+                "shop_domain": shop_domain or None,
+                "storefront_url": storefront_url,
                 "embed_key": embed_key,
                 "api_url": api_url,
                 "widget_script_url": settings.widget_script_url,

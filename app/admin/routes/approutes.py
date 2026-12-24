@@ -105,31 +105,61 @@ adminapprouter = APIRouter(
 )
 
 
-def _normalize_shop_domain_header(value: str) -> str:
-    host = (value or "").strip().replace("https://", "").replace("http://", "").split("/")[0]
+def _extract_host(value: str) -> str:
+    return (value or "").strip().replace("https://", "").replace("http://", "").split("/")[0]
+
+
+def _normalize_shop_domain_header(value: str, store_type: str | None = None) -> str:
+    host = _extract_host(value)
     if not host:
         return ""
+    st = str(store_type or "").lower().strip()
+    if st in ("comez", "website", "custom"):
+        return host
     if host.endswith(".myshopify.com"):
         return host
+    if "." in host and st != "shopify":
+        # Non-myshopify FQDN (e.g. nutztest.comez.in) — preserve verbatim
+        return host
     return f"{host.split('.')[0]}.myshopify.com"
+
+
+async def _resolve_store_for_user(user: dict):
+    store = None
+    chatbot_id = user.get("chatbot_id")
+    if chatbot_id:
+        store = await AdminDbContoller().find_one_ecom_store(chatbot_id)
+    if store is None and user.get("id"):
+        store = await AdminDbContoller().find_first_ecom_store_by_user_id(user["id"])
+    return store
 
 
 async def get_or_create_session(
     request: Request,
     *,
     provided_session_id: Optional[str] = None,
+    store=None,
 ) -> str:
     """
     Resolve an active ChatSession based on headers:
-    - x-shop-domain
+    - x-shop-domain (fallback: chatty-shop-url, then authenticated store's storefront_url / store_name)
     - x-customer-email (fallback: chatty-customer-email)
     - x-cart-token
     If `provided_session_id` is present, prefer that session (create it if missing).
     Returns session_id as a string.
     """
-    shop_domain = _normalize_shop_domain_header(
-        (request.headers.get(SHOP_DOMAIN_HEADER) or request.headers.get("chatty-shop-url") or "").strip()
-    )
+    raw_store_type = getattr(store, "store_type", None) if store else None
+    store_type_val = str(getattr(raw_store_type, "value", raw_store_type) or "").lower() or None
+
+    header_shop = (
+        request.headers.get(SHOP_DOMAIN_HEADER) or request.headers.get("chatty-shop-url") or ""
+    ).strip()
+    if not header_shop and store is not None:
+        header_shop = (
+            getattr(store, "storefront_url", None) or getattr(store, "store_name", None) or ""
+        ).strip()
+
+    shop_domain = _normalize_shop_domain_header(header_shop, store_type=store_type_val)
     customer_email = (request.headers.get(CUSTOMER_EMAIL_HEADER_ALT) or request.headers.get(CUSTOMER_EMAIL_HEADER) or "").strip() or None
     cart_token = (request.headers.get(CART_TOKEN_HEADER) or request.headers.get("chatty-cart-token") or "").strip() or None
 
@@ -358,8 +388,11 @@ async def load_first_convo(
 
     configure_gemini_env()
 
+    store = await _resolve_store_for_user(user)
+    chatbot_id = user.get("chatbot_id")
+
     resolved_session_id = await get_or_create_session(
-        http_request, provided_session_id=(body.session_id or None)
+        http_request, provided_session_id=(body.session_id or None), store=store
     )
     session_uuid = UUID(resolved_session_id)
 
@@ -374,13 +407,6 @@ async def load_first_convo(
         or http_request.headers.get(CUSTOMER_EMAIL_HEADER)
         or ""
     ).strip() or None
-
-    store = None
-    chatbot_id = user.get("chatbot_id")
-    if chatbot_id:
-        store = await AdminDbContoller().find_one_ecom_store(chatbot_id)
-    if store is None and user.get("id"):
-        store = await AdminDbContoller().find_first_ecom_store_by_user_id(user["id"])
 
     user_facts = ""
     previous_session_history = ""
@@ -468,8 +494,11 @@ async def process_orchestrate_chatbot(
     import time as _time
     _t_start = _time.perf_counter()
 
+    store = await _resolve_store_for_user(user)
+    chatbot_id = user.get("chatbot_id")
+
     resolved_session_id = await get_or_create_session(
-        http_request, provided_session_id=(body.session_id or None)
+        http_request, provided_session_id=(body.session_id or None), store=store
     )
     session_uuid = UUID(resolved_session_id)
    
@@ -512,13 +541,7 @@ async def process_orchestrate_chatbot(
     recent_msgs_list = list(recent_msgs)[::-1]
     chat_history = [_chat_history_entry(m) for m in recent_msgs_list]
 
-    store = None
-    chatbot_id = user.get("chatbot_id")
-    if chatbot_id:
-        store = await AdminDbContoller().find_one_ecom_store(chatbot_id)
-    if store is None and user.get("id"):
-        store = await AdminDbContoller().find_first_ecom_store_by_user_id(user["id"])
-
+    # Recent messages already loaded above; store was resolved before session lookup.
     store_type = str(
         getattr(getattr(store, "store_type", None), "value", getattr(store, "store_type", ""))
         or ""

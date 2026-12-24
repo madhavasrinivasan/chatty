@@ -59,6 +59,8 @@ def _results_index(hybrid_results: list[dict[str, Any]] | None) -> list[dict[str
                 "data_type": r.get("data_type"),
                 "discount_info": r.get("discount_info"),
                 "handle": r.get("handle"),
+                "visual_score": r.get("visual_score"),
+                "visual_reason": r.get("visual_reason"),
             }
         )
     return out
@@ -536,6 +538,14 @@ async def generate_final_response(
                     "url": r.get("url"),
                     "image_url": r.get("image_url"),
                     "discount_info": r.get("discount_info"),
+                    **(
+                        {
+                            "visual_score": r.get("visual_score"),
+                            "visual_reason": r.get("visual_reason"),
+                        }
+                        if r.get("visual_score") is not None
+                        else {}
+                    ),
                 }
                 for i, r in enumerate(indexed[:8])
             ],
@@ -619,12 +629,13 @@ async def generate_final_response(
     )
     if visual_search:
         instruction += (
-            "12. VISUAL SEARCH — MULTIPLE CANDIDATES. The shopper uploaded a photo. "
-            "Do NOT claim an exact match. Present the top 3 to 5 closest visual matches, "
-            "prefer different colors/styles when the catalog has near-duplicates, briefly "
-            "explain what matches (category, color, pattern, silhouette), and ask which one "
-            "they meant. If all matches are weak, say so clearly. Include 3-5 products in "
-            "selected_products when available.\n\n"
+            "12. VISUAL SEARCH — USE VISUAL SCORES & REASONS. The shopper uploaded a photo. "
+            "Each candidate may include visual_score (0-100) and visual_reason from our vision matcher. "
+            "If the catalog results are empty, clearly say you could not find a close match for that photo in the store "
+            "and offer to browse a category instead. "
+            "If the top candidate has visual_score >= 80, lead with it as the closest match and explain why using visual_reason, "
+            "plus offer 2-4 close alternatives when available. If all candidates have visual_score < 65, be honest that these are "
+            "only approximate visual matches and ask what specific feature matters most.\n\n"
         )
     else:
         instruction += "\n"

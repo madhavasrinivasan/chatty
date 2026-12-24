@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     # Models per stage. flash = higher quality; flash-lite = faster but lower quality.
     gemini_router_model: str = Field(default="gemini-2.5-flash")
     gemini_synthesis_model: str = Field(default="gemini-2.5-flash")
+    # Dedicated strong vision model for multi-image visual search reranking.
+    gemini_vision_model: str = Field(default="gemini-2.5-flash")
     gemini_embedding_model: str = Field(default="gemini-embedding-2")
     gemini_embedding_dimension: int = Field(default=768)
     gemini_embedding_location: str = Field(default="us-central1")
@@ -87,8 +89,9 @@ class Settings(BaseSettings):
     image_embedding_batch_size: int = Field(default=100)
     # Vision rerank of visual-search candidates (top image-embedding hits).
     image_rerank_enabled: bool = Field(default=True)
-    image_rerank_candidates: int = Field(default=8)
+    image_rerank_candidates: int = Field(default=15)
     image_rerank_top_k: int = Field(default=5)
+    image_rerank_min_score: int = Field(default=35)
     # Re-rank DB shortlist with Noul before Gemini synthesis (disabled — latency without gain)
     jev_rerank_enabled: bool = Field(default=False)
     jev_rerank_top_k: int = Field(default=8)

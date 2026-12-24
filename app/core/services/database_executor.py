@@ -483,18 +483,35 @@ class DatabaseExecutor:
         query_image_bytes = payload.get("query_image_bytes")
         query_image_url = payload.get("query_image_url")
         query_image_b64 = payload.get("query_image_base64")
+        query_image_mime = (payload.get("query_image_mime") or "").strip() or None
         if not query_image_bytes and query_image_b64:
             try:
-                if "," in str(query_image_b64):
-                    query_image_b64 = str(query_image_b64).split(",", 1)[1]
-                query_image_bytes = base64.b64decode(query_image_b64)
+                raw_b64 = str(query_image_b64)
+                if "," in raw_b64:
+                    header_part, raw_b64 = raw_b64.split(",", 1)
+                    if not query_image_mime and "image/png" in header_part.lower():
+                        query_image_mime = "image/png"
+                    elif not query_image_mime and "image/webp" in header_part.lower():
+                        query_image_mime = "image/webp"
+                    elif not query_image_mime and "image/jpeg" in header_part.lower():
+                        query_image_mime = "image/jpeg"
+                query_image_bytes = base64.b64decode(raw_b64)
             except Exception as b64_err:
                 print(f"⚠️ Failed decoding query_image_base64: {b64_err}", flush=True)
+        if query_image_bytes and not query_image_mime:
+            if query_image_bytes.startswith(b"\x89PNG"):
+                query_image_mime = "image/png"
+            elif query_image_bytes.startswith(b"RIFF") and b"WEBP" in query_image_bytes[:16]:
+                query_image_mime = "image/webp"
+            else:
+                query_image_mime = "image/jpeg"
 
         has_image = bool(query_image_bytes or query_image_url)
         if has_image:
-            # Visual search needs a shortlist for near-duplicate apparel.
-            limit = max(limit, 8)
+            # Visual search needs a wide recall shortlist for near-duplicate apparel
+            # before Gemini Vision reranks the top candidates.
+            rerank_k = int(getattr(settings, "image_rerank_candidates", 15) or 15)
+            limit = max(limit, rerank_k)
 
         conn = connections.get("default")
 
@@ -581,20 +598,28 @@ class DatabaseExecutor:
 
         try:
             if has_image:
-                print(f"🖼️ DatabaseExecutor generating multimodal embedding (has_image=True, text={semantic_context!r})", flush=True)
+                # Pure image-to-image vector search against store_knowledge.image_embedding
+                # (which stores image-only vectors). Mixing text captions into the image
+                # query vector dilutes cosine similarity (1.00 -> ~0.84) and degrades rank.
+                print(
+                    f"🖼️ DatabaseExecutor generating pure image embedding "
+                    f"(mime={query_image_mime}, limit={limit})",
+                    flush=True,
+                )
                 embedding = await Services.generate_multimodal_embedding(
-                    text=semantic_context or "",
+                    text="",
                     image_bytes=query_image_bytes,
                     image_url=query_image_url,
+                    mime_type=query_image_mime or "image/jpeg",
                     task_type="RETRIEVAL_QUERY",
                 )
-                # When searching with a photo, visual vector search must do the trick!
+                # Pure image vector search; modifiers are applied by Vision Rerank.
                 if not search_keywords:
                     vector_weight = 1.0
                     keyword_weight = 0.0
                 else:
-                    vector_weight = max(float(rrf.get("vector_weight", 0.85)), 0.85)
-                    keyword_weight = min(float(rrf.get("keyword_weight", 0.15)), 0.15)
+                    vector_weight = max(float(rrf.get("vector_weight", 0.9)), 0.9)
+                    keyword_weight = min(float(rrf.get("keyword_weight", 0.1)), 0.1)
             else:
                 embedding = await Services.generate_embedding(semantic_context)
 
